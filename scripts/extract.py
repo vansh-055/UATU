@@ -105,6 +105,79 @@ def split_sections(code, base):
     return sections
 
 
+def _page_type(template_name):
+    name = template_name.strip().lower()
+    if name.startswith("marvel database:") and name.endswith("template"):
+        return name.split(":", 1)[1][: -len(" template")].strip()
+    return None
+
+
+def split_outer_template(text):
+    """Fallback for pages where mwparserfromhell silently gives up on the
+    infobox template and returns it as plain text -- happens on a handful of
+    the largest pages (Thor, Wolverine: 170-220K chars, ~800 nested
+    templates). Locate the template by brace depth and split it on top-level
+    "|" ourselves; each param is then small enough to parse normally.
+
+    Returns (template_name, [(key, raw_value)], text_without_template), or
+    None if no balanced Marvel Database template is found."""
+    m = re.search(r"\{\{\s*Marvel Database:", text)
+    if not m:
+        return None
+    start, i, n = m.start(), m.start(), len(text)
+    depth = link = 0
+    cuts = []
+    while i < n:
+        two = text[i:i + 2]
+        if two == "{{":
+            depth += 1
+            i += 2
+        elif two == "}}":
+            depth -= 1
+            i += 2
+            if depth == 0:
+                break
+        elif two == "[[":
+            link += 1
+            i += 2
+        elif two == "]]":
+            link = max(0, link - 1)
+            i += 2
+        else:
+            if text[i] == "|" and depth == 1 and link == 0:
+                cuts.append(i)
+            i += 1
+    if depth != 0:
+        return None
+    end = i  # just past the closing }}
+    bounds = [start + 2, *cuts, end - 2]
+    name = text[bounds[0]:bounds[1]].strip()
+    pairs = []
+    for a, b in zip(bounds[1:], bounds[2:]):
+        key, eq, value = text[a + 1:b].partition("=")
+        if eq:
+            pairs.append((key.strip(), value))
+    return name, pairs, text[:start] + text[end:]
+
+
+def parse_infobox_params(pairs):
+    """[(key, raw_value)] -> (infobox_lines, prose_sections, categories)."""
+    infobox_lines, sections, categories = [], [], []
+    for key, raw in pairs:
+        if SKIP_PARAM.search(key):
+            continue
+        val_code = mwp.parse(raw)
+        categories += clean_code(val_code)
+        if key.lower() in PROSE_PARAMS or len(str(val_code)) > PROSE_LEN:
+            sections += split_sections(val_code, key)
+            continue
+        val = re.sub(r"\s*\n\s*", "; ", to_text(val_code))
+        val = re.sub(r"(^|; )\*\s*", r"\1", val).strip("; ")
+        if val:
+            infobox_lines.append(f"{key}: {val}")
+    return infobox_lines, sections, categories
+
+
 def parse_page(args):
     page_id, title, wikitext = args
     try:
@@ -112,24 +185,20 @@ def parse_page(args):
 
         infobox_lines, sections, categories, page_type = [], [], [], None
         for tmpl in code.filter_templates(recursive=False):
-            name = str(tmpl.name).strip()
-            if name.lower().startswith("marvel database:") and name.lower().endswith("template"):
-                page_type = name.split(":", 1)[1][: -len(" template")].strip().lower()
-                for p in tmpl.params:
-                    key = str(p.name).strip()
-                    if SKIP_PARAM.search(key):
-                        continue
-                    val_code = mwp.parse(str(p.value))
-                    categories += clean_code(val_code)
-                    if key.lower() in PROSE_PARAMS or len(str(val_code)) > PROSE_LEN:
-                        sections += split_sections(val_code, key)
-                        continue
-                    val = re.sub(r"\s*\n\s*", "; ", to_text(val_code))
-                    val = re.sub(r"(^|; )\*\s*", r"\1", val).strip("; ")
-                    if val:
-                        infobox_lines.append(f"{key}: {val}")
+            page_type = _page_type(str(tmpl.name))
+            if page_type:
+                pairs = [(str(p.name).strip(), str(p.value)) for p in tmpl.params]
+                infobox_lines, sections, categories = parse_infobox_params(pairs)
                 code.remove(tmpl)
                 break
+
+        if page_type is None:
+            split = split_outer_template(wikitext)
+            if split and _page_type(split[0]):
+                name, pairs, rest = split
+                page_type = _page_type(name)
+                infobox_lines, sections, categories = parse_infobox_params(pairs)
+                code = mwp.parse(rest)
 
         categories += clean_code(code)
         sections += split_sections(code, "Intro")
