@@ -1,0 +1,35 @@
+[
+  {"category": "explicit_universe", "question": "Who is the Spider-Man of Earth-1610?", "expected_titles": ["Peter Parker (Earth-1610)", "Miles Morales (Earth-1610)"]},
+  {"category": "explicit_universe", "question": "Tell me about Tony Stark from Earth-199999.", "expected_titles": ["Anthony Stark (Earth-199999)"]},
+  {"category": "explicit_universe", "question": "Who is Old Man Logan of Earth-807128?", "expected_titles": ["James Howlett (Earth-807128)"]},
+  {"category": "explicit_universe", "question": "Who is Gwen Stacy of Earth-65?", "expected_titles": ["Gwendolyn Stacy (Earth-65)"]},
+  {"category": "explicit_universe", "question": "What is Captain America like in Earth-1610?", "expected_titles": ["Steven Rogers (Earth-1610)"]},
+  {"category": "explicit_universe", "question": "Who is Miles Morales from Earth-1610?", "expected_titles": ["Miles Morales (Earth-1610)"]},
+
+  {"category": "relationship", "question": "Who is Black Panther's sister?", "expected_titles": ["Shuri (Earth-616)"]},
+  {"category": "relationship", "question": "Who is Cyclops's brother?", "expected_titles": ["Alexander Summers (Earth-616)", "Gabriel Summers (Earth-616)"]},
+  {"category": "relationship", "question": "Who are Mister Fantastic's children?", "expected_titles": ["Franklin Richards (Earth-616)", "Valeria Richards (Earth-616)"]},
+  {"category": "relationship", "question": "Who is Magneto's daughter?", "expected_titles": ["Lorna Dane (Earth-616)", "Anya Eisenhardt (Earth-616)"]},
+  {"category": "relationship", "question": "Who is Professor X's son?", "expected_titles": ["David Haller (Earth-616)", "Charles Xavier II (Earth-616)"]},
+  {"category": "relationship", "question": "Who was Doctor Doom's mother?", "expected_titles": ["Cynthia von Doom (Earth-616)"]},
+  {"category": "relationship", "question": "Who is the Hulk's cousin?", "expected_titles": ["Jennifer Walters (Earth-616)"]},
+  {"category": "relationship", "question": "Who killed Gwen Stacy?", "expected_titles": ["Norman Osborn (Earth-616)", "Gwendolyne Stacy (Earth-616)"]},
+  {"category": "relationship", "question": "Who is Thor's mother?", "expected_titles": ["Gaea (Earth-616)"]},
+  {"category": "relationship", "question": "Who are Wolverine's sons?", "expected_titles": ["Akihiro (Earth-616)", "Raze Darkhölme (Earth-616)", "William Downing (Earth-616)", "Erista (Earth-616)"]},
+
+  {"category": "narrative", "question": "How did Jean Grey die?", "expected_titles": ["Jean Grey (Earth-616)", "Dark Phoenix Saga"]},
+  {"category": "narrative", "question": "How did Bucky Barnes become the Winter Soldier?", "expected_titles": ["James Buchanan Barnes (Earth-616)"]},
+  {"category": "narrative", "question": "How did Peter Parker get his powers?", "expected_titles": ["Peter Parker (Earth-616)"]},
+  {"category": "narrative", "question": "How did Captain America end up frozen in ice?", "expected_titles": ["Steven Rogers (Earth-616)"]},
+  {"category": "narrative", "question": "What happened in the superhero Civil War?", "expected_titles": ["Civil War (Event)"]},
+  {"category": "narrative", "question": "What happened in House of M?", "expected_titles": ["House of M (Event)"]},
+
+  {"category": "entity", "question": "Who is Galactus?", "expected_titles": ["Galan (Earth-616)"]},
+  {"category": "entity", "question": "What is Mjolnir?", "expected_titles": ["Mjolnir"]},
+  {"category": "entity", "question": "Where is Wakanda?", "expected_titles": ["Wakanda"]},
+  {"category": "entity", "question": "Who is Deadpool?", "expected_titles": ["Wade Wilson (Earth-616)"]},
+  {"category": "entity", "question": "Who is Storm?", "expected_titles": ["Ororo Munroe (Earth-616)"]},
+  {"category": "entity", "question": "What are Doctor Strange's powers?", "expected_titles": ["Stephen Strange (Earth-616)"]},
+  {"category": "entity", "question": "Who is Daredevil?", "expected_titles": ["Matthew Murdock (Earth-616)"]},
+  {"category": "entity", "question": "What is the Infinity Gauntlet?", "expected_titles": ["Infinity Gauntlet", "Infinity Gauntlet (Event)"]}
+]
