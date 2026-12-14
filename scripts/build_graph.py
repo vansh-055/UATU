@@ -21,10 +21,12 @@ either way, so no information is silently dropped even when resolution fails.
 import json
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IN = ROOT / "data" / "articles.jsonl"
+DUMP = ROOT / "enmarveldatabase_pages_current.xml"
 OUT = ROOT / "data" / "graph.sqlite3"
 
 # Same junk-type filter as chunk.py -- graph nodes should correspond to
@@ -52,7 +54,42 @@ RELATION_FIELDS = {
 }
 
 TRAILING_PAREN_RE = re.compile(r"^(.*?)\s*\(([^()]*)\)\s*$")
+# Infobox fields naming the entity itself, best first -> aliases.kind. Used to
+# resolve "Magneto" -> Max Eisenhardt (Earth-616) for relation questions.
+ALIAS_FIELDS = {"name": 1, "currentalias": 1, "codenames": 2, "aliases": 3}
 LABEL_ONLY_RE = re.compile(r"^[A-Za-z /]+:$")  # e.g. "Formerly:" with no name attached
+# "| Parents = ..." up to the next top-level param line or the template's end.
+PARAM_RE = re.compile(r"^\|\s*([A-Za-z]+)\s*=(.*?)(?=^\s*\||^\}\})", re.M | re.S)
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")
+
+
+def load_link_targets(wanted_titles):
+    """{source_title: {(field, display_text.lower()): link_target}} from the
+    raw dump. extract.py flattens [[Bor Burison (Earth-616)|Bor]] to just
+    "Bor", throwing away the exact article the wiki editor linked to; name
+    matching on "Bor" then picks whatever article happens to be called that
+    (Bor (Earth-14412) -- wrong reality). The link target is ground truth, so
+    recover it here instead of guessing."""
+    links = {}
+    for _, el in ET.iterparse(DUMP):
+        if not el.tag.endswith("}page"):
+            continue
+        title = el.find("{*}title").text
+        if title in wanted_titles:
+            text = el.find(".//{*}text").text or ""
+            page = {}
+            for m in PARAM_RE.finditer(text[:200_000]):
+                field = m.group(1).lower()
+                if field not in RELATION_FIELDS:
+                    continue
+                for target, display in WIKILINK_RE.findall(m.group(2)):
+                    target = target.strip().replace("_", " ")
+                    display = re.sub(r"'{2,}", "", display or target).strip()
+                    page[(field, display.lower())] = target
+            if page:
+                links[title] = page
+        el.clear()
+    return links
 
 
 def bare_name(title):
@@ -72,6 +109,7 @@ def main():
     OUT.unlink(missing_ok=True)
     con = sqlite3.connect(OUT)
     con.execute("CREATE TABLE nodes (title TEXT PRIMARY KEY, bare_name TEXT, universe TEXT, type TEXT, url TEXT)")
+    con.execute("CREATE TABLE aliases (alias TEXT, title TEXT, kind INTEGER)")
     con.execute("""CREATE TABLE edges (
         id INTEGER PRIMARY KEY, source_title TEXT, relation TEXT,
         target_name TEXT, target_title TEXT, note TEXT)""")
@@ -94,7 +132,15 @@ def main():
     )
     print(f"  {len(articles)} nodes")
 
-    def resolve(name, source_universe):
+    print("loading exact link targets from the raw dump...")
+    titles = {d["title"] for d in articles}
+    link_targets = load_link_targets(titles)
+    print(f"  link targets for {len(link_targets)} articles")
+
+    def resolve(name, source_universe, source_title=None, field=None):
+        linked = link_targets.get(source_title, {}).get((field, name.lower()))
+        if linked in titles:
+            return linked
         candidates = name_index.get(name.lower())
         if not candidates:
             return None
@@ -119,7 +165,8 @@ def main():
             if ":" not in line:
                 continue
             key, _, value = line.partition(":")
-            relation = RELATION_FIELDS.get(key.strip().lower())
+            field = key.strip().lower()
+            relation = RELATION_FIELDS.get(field)
             if not relation or not value.strip():
                 continue
             for segment in value.split(";"):
@@ -129,8 +176,26 @@ def main():
                 name, note = parse_segment(segment)
                 if not name:
                     continue
-                target_title = resolve(name, d["universe"])
+                target_title = resolve(name, d["universe"], d["title"], field)
                 edges.append((d["title"], relation, name, target_title, note))
+
+    print("aliases...")
+    aliases = set()
+    for d in articles:
+        aliases.add((bare_name(d["title"]).lower(), d["title"], 0))
+        for line in d["infobox"].split("\n"):
+            key, _, value = line.partition(":")
+            kind = ALIAS_FIELDS.get(key.strip().lower())
+            if kind is None:
+                continue
+            for seg in value.split(";"):
+                name, _ = parse_segment(seg)
+                name = name.strip(" .,\"'")
+                if 1 < len(name) <= 60 and name.lower() not in ("inapplicable", "unknown", "unrevealed"):
+                    aliases.add((name.lower(), d["title"], kind))
+    con.executemany("INSERT INTO aliases VALUES (?, ?, ?)", aliases)
+    con.execute("CREATE INDEX idx_aliases ON aliases(alias)")
+    print(f"  {len(aliases)} aliases")
 
     con.executemany(
         "INSERT INTO edges (source_title, relation, target_name, target_title, note) VALUES (?, ?, ?, ?, ?)",
