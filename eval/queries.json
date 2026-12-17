@@ -21,5 +21,9 @@
   {"question": "Who is Jane Foster?", "expected_titles": ["Jane Foster (Earth-616)"]},
   {"question": "Who is Sif?", "expected_titles": ["Sif (Earth-616)"]},
   {"question": "Who is Heimdall?", "expected_titles": ["Heimdall (Earth-616)"]},
-  {"question": "Who killed Surtur?", "expected_titles": ["Surtur (Earth-616)"]}
+  {"question": "Who killed Surtur?", "expected_titles": ["Surtur (Earth-616)"]},
+  {"question": "What is Kang the Conqueror's backstory?", "expected_titles": ["Nathaniel Richards (Kang) (Earth-6311)"]},
+  {"question": "Who is Kang the Conqueror?", "expected_titles": ["Nathaniel Richards (Kang) (Earth-6311)"]},
+  {"question": "Who is Ghost-Spider?", "expected_titles": ["Gwendolyn Stacy (Earth-65)"]},
+  {"question": "Who is Miles Morales?", "expected_titles": ["Miles Morales (Earth-1610)"]}
 ]

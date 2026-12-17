@@ -1,4 +1,4 @@
-"""CLI: ask a question, answered in Uatu's voice using retrieved wiki chunks.
+"""CLI: ask a question, answered from retrieved wiki chunks (plain, grounded; see rag.DEFAULT_PROMPT).
 
 Thin wrapper around rag.RagEngine -- see rag.py for the actual retrieval +
 generation logic (also used by web/app.py).

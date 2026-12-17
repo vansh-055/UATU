@@ -71,6 +71,17 @@ def bare_name(title):
     return CANON_SUFFIX_RE.sub("", SUBPAGE_RE.sub("", title)).strip()
 
 
+def sampling_kwargs(temperature):
+    """temperature 0 -> greedy decoding (deterministic); >0 -> sampling."""
+    return dict(do_sample=True, temperature=temperature) if temperature > 0 else dict(do_sample=False)
+
+
+def chunk_pos(chunk_id):
+    """'1678:3:12' -> (1678, 3, 12): article, section, chunk -- sorts chunks
+    into reading order (string sort would put 3:12 before 3:2)."""
+    return tuple(int(x) for x in chunk_id.split(":"))
+
+
 def universe_of(meta):
     """Chunk metadata's universe, falling back to the title: extract.py only
     reads a universe from a title that ENDS in "(Earth-...)", so subpages
@@ -147,6 +158,27 @@ context does not contain the answer, say so in character -- do not invent facts.
 PLAIN_PROMPT = """You answer questions about the Marvel universe. Use ONLY the \
 facts given in the context below. If the context does not contain the \
 answer, say you don't know -- do not invent facts."""
+
+# Main-entity channel (_main_entities): words that never start or end a
+# character name in a question, so "brother" / "powers" / "who is" aren't
+# looked up as aliases (there IS a character whose name is "Father").
+ENTITY_STOPWORDS = set("""who what when where why how is are was were the a an
+of in on to did does do tell me about his her their its from and or be become
+became get got like story backstory happened end up powers""".split()) | {
+    "son", "sons", "daughter", "daughters", "child", "children", "kids", "father",
+    "dad", "mother", "mom", "parent", "parents", "brother", "brothers", "sister",
+    "sisters", "sibling", "siblings", "twin", "cousin", "uncle", "aunt", "wife",
+    "husband", "killed", "murdered"}
+ENTITY_MIN_DEGREE = 10   # the non-616 entity must be a well-connected page...
+ENTITY_DOMINANCE = 3     # ...and have 3x the edges of any Earth-616 claimant
+ENTITY_WEIGHT = 2.0  # same as RELATION_WEIGHT: a resolved name is strong evidence
+
+# What the app and CLI actually use. Faithfulness first: on eval_grounding.py
+# the persona roughly halved NLI faithfulness vs the plain prompt (0.38 vs
+# 0.59), and sampling adds variance on top. PERSONA is kept for when it's
+# reworked; until then answers are plain and greedy (deterministic).
+DEFAULT_PROMPT = PLAIN_PROMPT
+DEFAULT_TEMPERATURE = 0.0
 
 
 class RagEngine:
@@ -232,6 +264,66 @@ class RagEngine:
             if not got["ids"]:
                 got = self.collection.get(where={"title": title}, limit=1)
             ids.extend(got["ids"])
+        return ids
+
+    def _degree(self, titles):
+        if not titles:
+            return {}
+        ph = ",".join("?" * len(titles))
+        return dict(self.graph.execute(
+            f"SELECT source_title, count(*) FROM edges WHERE source_title IN ({ph}) GROUP BY source_title",
+            list(titles)))
+
+    def _main_entities(self, question):
+        """Characters the question names whose main article is NOT Earth-616.
+
+        Everything else in retrieval leans on Earth-616 (canonical promotion,
+        universe bias), which is right for Thor or Peter Parker but wrong for
+        Kang: his main page is "Nathaniel Richards (Kang) (Earth-6311)", so
+        "Kang's backstory" retrieved Reed Richards' father (Nathaniel Richards
+        of Earth-616) and an episode list instead.
+
+        Looks up each phrase of the question (longest first) as a Name/
+        CurrentAlias in the alias table. Fires only when the best match is a
+        well-connected non-616 page with ENTITY_DOMINANCE x the edges of any
+        Earth-616 page with that name -- Kang's 616 claimants are an android
+        (2 edges) and a Heroes Reborn variant; Thor's and Doom's 616 pages
+        dwarf their alternates, so they're left to the normal pipeline."""
+        words = [w[:-2] if w.endswith("'s") else w
+                 for w in re.findall(r"[a-z0-9][a-z0-9'.\-]*", question.lower().replace("’", "'"))]
+        used, found = set(), []
+        for n in range(min(5, len(words)), 0, -1):
+            for i in range(len(words) - n + 1):
+                span = set(range(i, i + n))
+                gram = words[i:i + n]
+                if span & used or gram[0] in ENTITY_STOPWORDS or gram[-1] in ENTITY_STOPWORDS:
+                    continue
+                phrase = " ".join(gram)
+                titles = [t for (t,) in self.graph.execute(
+                    "SELECT DISTINCT title FROM aliases WHERE alias = ? AND kind <= 1", (phrase,))]
+                if not titles:
+                    continue
+                used |= span
+                rivals = {t for (t,) in self.graph.execute(
+                    "SELECT DISTINCT title FROM aliases WHERE alias = ? AND kind <= 2 AND title LIKE '%(Earth-616)'",
+                    (phrase,))}
+                rivals |= {t for (t,) in self.graph.execute(
+                    "SELECT title FROM nodes WHERE universe = 'Earth-616' AND (bare_name = ? OR bare_name LIKE ?)",
+                    (phrase, phrase + " %"))}
+                degree = self._degree(set(titles) | rivals)
+                best = max(titles, key=lambda t: degree.get(t, 0))
+                best_616 = max((degree.get(t, 0) for t in rivals), default=0)
+                if (not best.endswith("(Earth-616)") and degree.get(best, 0) >= ENTITY_MIN_DEGREE
+                        and degree.get(best, 0) >= ENTITY_DOMINANCE * best_616):
+                    found.append(best)
+        return list(dict.fromkeys(found))
+
+    def _lead_chunks(self, title):
+        """Infobox + first Overview chunk: who the entity is, in two chunks."""
+        ids = []
+        for heading in ("Infobox", "Overview"):
+            got = self.collection.get(where={"$and": [{"title": title}, {"heading": heading}]})
+            ids.extend(sorted(got["ids"], key=chunk_pos)[:1])
         return ids
 
     def _parse_relation_query(self, question):
@@ -338,7 +430,7 @@ class RagEngine:
                 break
         return ids
 
-    def _promote_canonical(self, scores, universe="Earth-616"):
+    def _promote_canonical(self, scores, universe="Earth-616", skip_bares=()):
         """A character can have 1000+ alternate-reality namesakes (583 for
         Thor Odinson, 1003 for Peter Parker) whose chunks are near-identical
         to vector/BM25 search, so the Earth-616 chunk can fail to make the
@@ -363,11 +455,13 @@ class RagEngine:
                 best[bare] = max(best.get(bare, 0.0), scores[id_])
         promoted = dict(scores)
         for bare, score in best.items():
+            if bare in skip_bares:
+                continue
             for id_ in self._representative_chunks([f"{bare} ({universe})"]):
                 promoted[id_] = max(promoted.get(id_, 0.0), score)
         return promoted
 
-    def _with_universe_bias(self, scores, universe=None):
+    def _with_universe_bias(self, scores, universe=None, mainline_titles=()):
         """Nudge ranking toward Earth-616 / untagged (mainline, or realities
         that don't need a disambiguator -- locations, events) when nothing
         else distinguishes two candidates. Without this, an ambiguous query
@@ -389,11 +483,12 @@ class RagEngine:
         biased = dict(scores)
         for id_, meta in zip(got["ids"], got["metadatas"]):
             u = universe_of(meta)
-            if (u.lower() == universe) if universe else u in ("Earth-616", ""):
+            if (u.lower() == universe) if universe else (u in ("Earth-616", "") or meta["title"] in mainline_titles):
                 biased[id_] = biased.get(id_, 0.0) + bonus
         return biased
 
-    def retrieve(self, question, k=8, pool=30, use_bm25=True, use_graph=True, use_bias=True, use_relations=True):
+    def retrieve(self, question, k=8, pool=30, use_bm25=True, use_graph=True, use_bias=True,
+                 use_relations=True, expand=True, max_extra=6):
         """Hybrid retrieval: vector + BM25 search (each over a wider `pool`
         than needed), a preliminary fusion of those two picks graph-expansion
         seeds, then all three channels (vector, BM25, graph) are fused
@@ -418,7 +513,19 @@ class RagEngine:
             named = None
         if use_bias:
             target = f"Earth-{named[len('earth-'):].upper()}" if named else "Earth-616"
-            fused = self._promote_canonical(fused, target)
+            # Named characters whose main page isn't Earth-616 (Kang ->
+            # Earth-6311): don't promote their 616 namesake (Reed's father,
+            # also "Nathaniel Richards"), pull in their lead chunks instead,
+            # and treat them as mainline for the bias.
+            mainline = self._main_entities(question) if use_graph and not named else []
+            fused = self._promote_canonical(fused, target, skip_bares={bare_name(t) for t in mainline})
+        else:
+            mainline = []
+
+        if mainline:
+            for t_rank, title in enumerate(mainline):
+                for id_ in self._lead_chunks(title):
+                    fused[id_] = fused.get(id_, 0.0) + ENTITY_WEIGHT / (RRF_K + t_rank + 1)
 
         if use_relations and use_graph:
             for rank, id_ in enumerate(self._relation_search(question)):
@@ -428,7 +535,7 @@ class RagEngine:
             # Seed graph expansion from a universe-biased view, so an
             # ambiguous query doesn't seed expansion from 10 near-identical
             # alternate-reality namesakes instead of the relevant entity.
-            seed_scores = self._with_universe_bias(fused, named) if use_bias else fused
+            seed_scores = self._with_universe_bias(fused, named, mainline) if use_bias else fused
             prelim_ids = sorted(seed_scores, key=seed_scores.get, reverse=True)[:10]
             seed_titles = self._titles_for(prelim_ids)
             graph_ids = self._graph_search(seed_titles, pool)
@@ -436,20 +543,65 @@ class RagEngine:
                 fused[id_] = fused.get(id_, 0.0) + GRAPH_WEIGHT / (RRF_K + rank + 1)
 
         if use_bias:
-            fused = self._with_universe_bias(fused, named)
+            fused = self._with_universe_bias(fused, named, mainline)
         top_ids = sorted(fused, key=fused.get, reverse=True)[:k]
 
         got = self.collection.get(ids=top_ids, include=["documents", "metadatas"])
         # collection.get() doesn't preserve the order of the `ids` you pass
         # it -- rebuild the fused ranking order from the lookup.
         by_id = dict(zip(got["ids"], zip(got["documents"], got["metadatas"])))
-        return [by_id[i] for i in top_ids if i in by_id]
+        top_ids = [i for i in top_ids if i in by_id]
+        if expand:
+            top_ids = self._expand_context(top_ids, by_id, max_extra)
+        return [by_id[i] for i in top_ids]
+
+    def _expand_context(self, top_ids, by_id, max_extra):
+        """Turn scattered hits into readable context for the main subject.
+
+        Story questions ("How did Jean Grey die?") retrieve isolated
+        mid-History chunks: each matches some words but none tells the story,
+        and the article's Overview -- a coherent summary that usually does --
+        rarely ranks, because it's phrased differently from the question.
+        So for the subject (the article with the most hits; ties by rank):
+        add its Overview, then the chunk after/before each History hit, then
+        put everything in article order so the model reads a sequence rather
+        than shuffled fragments. Only the subject's article is expanded and
+        only its chunks are added, so the ranked list of *titles* is
+        unchanged (articles keep their first-appearance order)."""
+        titles = [by_id[i][1]["title"] for i in top_ids]
+        if not titles:
+            return top_ids
+        counts = {t: titles.count(t) for t in titles}
+        subject = max(dict.fromkeys(titles), key=lambda t: counts[t])  # stable: first max wins
+        subject_ids = [i for i, t in zip(top_ids, titles) if t == subject]
+        article = subject_ids[0].split(":")[0]
+
+        extra = []
+        lead = self.collection.get(where={"$and": [{"title": subject}, {"heading": "Overview"}]})
+        extra.extend(sorted(lead["ids"], key=chunk_pos)[:2])
+        for step in (1, -1):
+            for id_ in subject_ids:
+                if by_id[id_][1]["heading"] == "Infobox":
+                    continue
+                _, s, c = chunk_pos(id_)
+                if c + step >= 0:
+                    extra.append(f"{article}:{s}:{c + step}")
+        extra = [i for i in dict.fromkeys(extra) if i not in by_id][:max_extra]
+        if extra:
+            got = self.collection.get(ids=extra, include=["documents", "metadatas"])
+            by_id.update(zip(got["ids"], zip(got["documents"], got["metadatas"])))
+            top_ids = top_ids + [i for i in extra if i in by_id]
+
+        article_rank = {}
+        for i in top_ids:
+            article_rank.setdefault(by_id[i][1]["title"], len(article_rank))
+        return sorted(top_ids, key=lambda i: (article_rank[by_id[i][1]["title"]], chunk_pos(i)))
 
     def build_prompt(self, question, chunks):
         context = "\n\n".join(f"[{meta['title']} / {meta['heading']}]\n{doc}" for doc, meta in chunks)
         return f"Context:\n{context}\n\nQuestion: {question}"
 
-    def _build_messages(self, question, chunks, history, system_prompt=PERSONA):
+    def _build_messages(self, question, chunks, history, system_prompt=DEFAULT_PROMPT):
         """history is prior {role, content} turns, WITHOUT their retrieved
         context blocks -- only the current turn gets a context block. Repeating
         every past turn's full retrieved context would make the prompt grow
@@ -462,7 +614,7 @@ class RagEngine:
         return messages
 
     def answer(self, question, history=None, k=8, max_new_tokens=400,
-               temperature=0.7, system_prompt=PERSONA, chunks=None):
+               temperature=DEFAULT_TEMPERATURE, system_prompt=DEFAULT_PROMPT, chunks=None):
         """temperature=0 -> greedy decoding (deterministic; what evals use).
         Pass `chunks` to skip retrieval when the caller already has them."""
         if chunks is None:
@@ -471,15 +623,15 @@ class RagEngine:
         inputs = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
         ).to(self.device)
-        sampling = dict(do_sample=True, temperature=temperature) if temperature > 0 else dict(do_sample=False)
         with torch.no_grad():
-            output = self.model.generate(**inputs, max_new_tokens=max_new_tokens, **sampling)
+            output = self.model.generate(**inputs, max_new_tokens=max_new_tokens, **sampling_kwargs(temperature))
         reply = self.tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
         sources = [{"title": m["title"], "heading": m["heading"], "url": m["url"]} for _, m in chunks]
         return reply, sources
 
-    def answer_stream(self, question, history=None, k=8, max_new_tokens=400):
+    def answer_stream(self, question, history=None, k=8, max_new_tokens=400,
+                      temperature=DEFAULT_TEMPERATURE, system_prompt=DEFAULT_PROMPT):
         """Same as answer(), but yields ("sources", [...]) once up front, then
         ("token", text) repeatedly as the model generates, then ("done", None).
         Lets the web UI show text as it's written instead of waiting the full
@@ -488,7 +640,7 @@ class RagEngine:
         sources = [{"title": m["title"], "heading": m["heading"], "url": m["url"]} for _, m in chunks]
         yield "sources", sources
 
-        messages = self._build_messages(question, chunks, history or [])
+        messages = self._build_messages(question, chunks, history or [], system_prompt)
         inputs = self.tokenizer.apply_chat_template(
             messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
         ).to(self.device)
@@ -499,7 +651,7 @@ class RagEngine:
         # output as it's produced, instead of only after generation finishes.
         thread = threading.Thread(
             target=self.model.generate,
-            kwargs=dict(**inputs, max_new_tokens=max_new_tokens, do_sample=True, temperature=0.7, streamer=streamer),
+            kwargs=dict(**inputs, max_new_tokens=max_new_tokens, streamer=streamer, **sampling_kwargs(temperature)),
         )
         thread.start()
         for text in streamer:
