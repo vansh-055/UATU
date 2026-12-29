@@ -247,7 +247,8 @@ OBJECT_PRONOUNS = {"him", "them", "this", "that", "these", "those"}
 FOLLOWUP_START_RE = re.compile(r"^(?:and|but|so|also|then|what about|how about|why|how come)\b", re.I)
 REWRITE_PROMPT = """Rewrite the user's last question so it makes sense without \
 the conversation. Replace words like he, she, his, her, they, it with the name \
-they refer to. Keep the meaning the same. Do not answer it. Output only the \
+they refer to, copying the name exactly as the conversation writes it. If the \
+last question already makes sense on its own, output it unchanged. Keep the meaning the same. Do not answer it. Output only the \
 rewritten question.
 
 Conversation:
@@ -266,7 +267,13 @@ Conversation:
 User: What are Namor's powers?
 Assistant: Namor has super strength and can fly.
 Last question: what about Iron Fist?
-Rewritten: What are Iron Fist's powers?"""
+Rewritten: What are Iron Fist's powers?
+
+Conversation:
+User: Who is Thor?
+Assistant: Thor is the Asgardian god of thunder.
+Last question: When did Kitty Pryde join the X-Men and what was her codename?
+Rewritten: When did Kitty Pryde join the X-Men and what was her codename?"""
 
 # What the app and CLI actually use. Faithfulness first: on eval_grounding.py
 # the persona roughly halved NLI faithfulness vs the plain prompt (0.38 vs
@@ -444,8 +451,15 @@ class RagEngine:
         return False
 
     def standalone_question(self, question, history):
-        """The question to search for. Unchanged unless it's a follow-up."""
-        if not history or not self._needs_history(question):
+        """The question to search for. Unchanged unless it's a follow-up.
+
+        followup_gate decides who spots follow-ups: "llm" (default) sends every
+        question asked mid-chat to the rewrite, which returns it unchanged if
+        it already stands alone; "rules" only rewrites what _needs_history
+        flags (pronouns, "what about..."), which misses e.g. "and the sister?"."""
+        if not history:
+            return question
+        if getattr(self, "followup_gate", "llm") == "rules" and not self._needs_history(question):
             return question
         # Long answers bury the names that matter; their first lines have them.
         convo = "\n".join(f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content'][:300]}"
@@ -459,7 +473,12 @@ class RagEngine:
             output = self.model.generate(**inputs, max_new_tokens=48, do_sample=False)
         text = self.tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
         text = text.splitlines()[0].removeprefix("Rewritten:").strip() if text else ""
-        return text or question
+        # "who is groot" -> "Who is Groot?" is no rewrite, but still nudges the
+        # ranking; keep the user's exact words when only case/punctuation moved.
+        squash = lambda q: re.sub(r"[^a-z0-9]", "", q.lower())
+        if not text or squash(text) == squash(question):
+            return question
+        return text
 
     def _lead_chunks(self, title):
         """Infobox + first Overview chunk: who the entity is, in two chunks."""
