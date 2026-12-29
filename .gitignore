@@ -13,9 +13,13 @@ __pycache__/
 /Special:Version.html
 /errors.log
 /extract.log
+/env
+.env
+.env.*
 
 # Generated pipeline data -- huge, fully reproducible by rerunning scripts/
 /data/
 
 # Runtime logs
 /web/server.log
+STUDY_GUIDE.md

@@ -32,6 +32,7 @@ averaging their raw scores -- cosine similarity (0 to 1), BM25 scores
 (unbounded, corpus-dependent), and "how many hops in a graph" aren't on
 comparable scales, but a chunk's *rank position* within each list always is.
 """
+import difflib
 import re
 import sqlite3
 import threading
@@ -130,6 +131,72 @@ RELATION_QUERY_PATTERNS = [
     # "Who killed Gwen Stacy?"
     re.compile(r"^who\s+(?P<word>killed|murdered)\s+(?:the\s+)?(?P<subj>[^?.,]+)", re.I),
 ]
+# Loose relation detection (when the patterns above miss "who's loki's dad",
+# "scarlet witch twin"): a relation word anywhere + a known name.
+KILLER_WORDS = {"killed", "murdered", "killer", "murderer", "death"}
+VICTIMS_RE = re.compile(
+    r"\b(?:who|whom)\s+(?:did|has|have|had)\s+(?:the\s+)?(?P<subj>.+?)\s+(?:kill|killed|murder|murdered)\b"
+    r"|\b(?P<subj2>[\w\s.\-]+?)['’]s?\s+victims\b", re.I)
+
+# LLM relation parsing (_parse_relation_llm): the model names the person and
+# picks ONE word from this list; the word maps to a graph relation and to the
+# word that edge notes use ("father, deceased"). Anything else -> not a
+# relation question.
+RELATION_VOCAB = {
+    "father": ("parent", "father"), "mother": ("parent", "mother"), "parent": ("parent", "parent"),
+    "son": ("child", "son"), "daughter": ("child", "daughter"), "child": ("child", "child"),
+    "brother": ("sibling", "brother"), "sister": ("sibling", "sister"), "sibling": ("sibling", "sibling"),
+    "twin": ("sibling", "twin"), "cousin": ("relative", "cousin"), "uncle": ("relative", "uncle"),
+    "aunt": ("relative", "aunt"), "spouse": ("relative", "wife"), "killer": ("killed_by", "killed"),
+    "victims": ("victims", "kill"),
+}
+# Plurals/synonyms the model emits despite the rule ("children", "victim"):
+# map them onto RELATION_VOCAB instead of dropping the parse.
+RELATION_VOCAB_ALIASES = {
+    "children": "child", "kids": "child", "kid": "child", "sons": "son", "daughters": "daughter",
+    "parents": "parent", "brothers": "brother", "sisters": "sister", "siblings": "sibling",
+    "cousins": "cousin", "wife": "spouse", "husband": "spouse", "victim": "victims", "killers": "killer",
+}
+RELATION_PROMPT = """You classify questions about Marvel characters for a family-tree lookup.
+
+## Output format
+Exactly two lines, nothing else:
+relation: <one word>
+person: <name copied from the question>
+
+## Rules
+- `relation` must be ONE of: father, mother, parent, son, daughter, child, brother, sister, sibling, twin, cousin, uncle, aunt, spouse, killer, victims, none
+- `person` is the character the question is ABOUT -- the one whose relative is asked for. Copy the name as written in the question.
+- "who killed X" / "who was responsible for X's death" -> killer, person X
+- "who did X kill" / "X's victims" -> victims, person X
+- "who calls X dad" / "X's kids" -> child, person X
+- If the question is not asking for a relative, killer or victim, answer `relation: none` and `person: none`.
+
+## Examples
+Q: who's luke cage's wife
+relation: spouse
+person: luke cage
+
+Q: who raised namor
+relation: parent
+person: namor
+
+Q: who calls iron fist dad
+relation: child
+person: iron fist
+
+Q: whose fault was jessica jones's death
+relation: killer
+person: jessica jones
+
+Q: who did bullseye kill
+relation: victims
+person: bullseye
+
+Q: what are moon knight's powers
+relation: none
+person: none"""
+
 RRF_K = 60  # standard RRF damping constant -- softens how much a rank-1 vs
             # rank-2 difference matters, so one retriever's #1 pick doesn't
             # automatically beat the other retriever's #1 pick by default
@@ -172,6 +239,34 @@ became get got like story backstory happened end up powers""".split()) | {
 ENTITY_MIN_DEGREE = 10   # the non-616 entity must be a well-connected page...
 ENTITY_DOMINANCE = 3     # ...and have 3x the edges of any Earth-616 claimant
 ENTITY_WEIGHT = 2.0  # same as RELATION_WEIGHT: a resolved name is strong evidence
+
+# Follow-up questions (standalone_question): "who is his brother?" can't be
+# searched for as-is, so it's rewritten using the chat before retrieval.
+POSSESSIVE_OR_SUBJECT = {"he", "his", "she", "they", "their", "it", "its"}
+OBJECT_PRONOUNS = {"him", "them", "this", "that", "these", "those"}
+FOLLOWUP_START_RE = re.compile(r"^(?:and|but|so|also|then|what about|how about|why|how come)\b", re.I)
+REWRITE_PROMPT = """Rewrite the user's last question so it makes sense without \
+the conversation. Replace words like he, she, his, her, they, it with the name \
+they refer to. Keep the meaning the same. Do not answer it. Output only the \
+rewritten question.
+
+Conversation:
+User: Who is Luke Cage?
+Assistant: Luke Cage is a hero with unbreakable skin.
+Last question: who is his wife?
+Rewritten: Who is Luke Cage's wife?
+
+Conversation:
+User: Who is Luke Cage's wife?
+Assistant: Jessica Jones.
+Last question: what are her powers?
+Rewritten: What are Jessica Jones's powers?
+
+Conversation:
+User: What are Namor's powers?
+Assistant: Namor has super strength and can fly.
+Last question: what about Iron Fist?
+Rewritten: What are Iron Fist's powers?"""
 
 # What the app and CLI actually use. Faithfulness first: on eval_grounding.py
 # the persona roughly halved NLI faithfulness vs the plain prompt (0.38 vs
@@ -318,6 +413,54 @@ class RagEngine:
                     found.append(best)
         return list(dict.fromkeys(found))
 
+    def _names_someone(self, words):
+        """Does this run of words contain a well-connected character's name?"""
+        for n in range(min(4, len(words)), 0, -1):
+            for i in range(len(words) - n + 1):
+                gram = words[i:i + n]
+                if gram[0] in ENTITY_STOPWORDS or gram[-1] in ENTITY_STOPWORDS:
+                    continue
+                titles = [t for (t,) in self.graph.execute(
+                    "SELECT DISTINCT title FROM aliases WHERE alias = ? AND kind <= 1", (" ".join(gram),))]
+                if max(self._degree(titles).values(), default=0) >= ENTITY_MIN_DEGREE:
+                    return True
+        return False
+
+    def _needs_history(self, question):
+        """Does the question lean on the conversation? A pronoun alone doesn't
+        decide it: in "How did Peter Parker get his powers?" the name comes
+        first, so "his" is already explained. Object pronouns are the
+        exception -- "Did Thanos kill him?" names Thanos, not "him"."""
+        if FOLLOWUP_START_RE.match(question.strip()):
+            return True
+        words = [w[:-2] if w.endswith("'s") else w
+                 for w in re.findall(r"[a-z0-9][a-z0-9'.\-]*", question.lower().replace("\u2019", "'"))]
+        words = [w.rstrip(".") for w in words]
+        for i, w in enumerate(words):
+            if w in OBJECT_PRONOUNS or (w == "her" and i == len(words) - 1):
+                return True
+            if w in POSSESSIVE_OR_SUBJECT or w == "her":
+                return not self._names_someone(words[:i])
+        return False
+
+    def standalone_question(self, question, history):
+        """The question to search for. Unchanged unless it's a follow-up."""
+        if not history or not self._needs_history(question):
+            return question
+        # Long answers bury the names that matter; their first lines have them.
+        convo = "\n".join(f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content'][:300]}"
+                          for m in history[-4:])
+        messages = [{"role": "system", "content": REWRITE_PROMPT},
+                    {"role": "user", "content": f"Conversation:\n{convo}\nLast question: {question}\nRewritten:"}]
+        inputs = self.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
+        ).to(self.device)
+        with torch.no_grad():
+            output = self.model.generate(**inputs, max_new_tokens=48, do_sample=False)
+        text = self.tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        text = text.splitlines()[0].removeprefix("Rewritten:").strip() if text else ""
+        return text or question
+
     def _lead_chunks(self, title):
         """Infobox + first Overview chunk: who the entity is, in two chunks."""
         ids = []
@@ -327,14 +470,130 @@ class RagEngine:
         return ids
 
     def _parse_relation_query(self, question):
-        """-> (subject text, relation, asked word) or None."""
+        """-> (subject text, relation, asked word) or None.
+
+        Strict patterns first ("Who is X's father?"). If they miss -- or catch
+        a subject that isn't a name ("the name of Loki") -- fall back to a
+        relation word anywhere plus a name found in the alias table, which
+        handles "who's loki's dad", "Thor's mother?", "scarlet witch twin".
+        "victims" is the reverse of killed_by: "Who did Magneto kill?"."""
+        q = question.strip()
+        mode = getattr(self, "relation_parser", "llm" if getattr(self, "model", None) is not None else "loose")
+        if mode == "llm":
+            return self._parse_relation_llm(q)
+        if mode == "strict":
+            for pat in RELATION_QUERY_PATTERNS:
+                m = pat.search(q)
+                if m:
+                    word = m.group("word").lower()
+                    return m.group("subj").strip(), ("killed_by" if word in ("killed", "murdered") else RELATION_WORDS[word]), word
+            return None
+        m = VICTIMS_RE.search(q)
+        if m:
+            subj = (m.group("subj") or m.group("subj2")).strip()
+            if self._entity_spans(self._words(subj)):
+                return subj, "victims", "kill"
+        strict = None
         for pat in RELATION_QUERY_PATTERNS:
-            m = pat.search(question.strip())
+            m = pat.search(q)
             if m:
                 word = m.group("word").lower()
                 relation = "killed_by" if word in ("killed", "murdered") else RELATION_WORDS[word]
-                return m.group("subj").strip(), relation, word
-        return None
+                strict = (m.group("subj").strip(), relation, word)
+                break
+        if strict:
+            subj_words = self._words(strict[0])
+            if [(0, len(subj_words))] == self._entity_spans(subj_words):  # the whole subject is a name
+                return strict
+        return self._parse_relation_loose(q) or strict
+
+    def _parse_relation_llm(self, question):
+        """The model names the person and the relation; validated against
+        RELATION_VOCAB and the question text, so a bad output adds nothing."""
+        messages = [{"role": "system", "content": RELATION_PROMPT},
+                    {"role": "user", "content": f"Q: {question}"}]
+        inputs = self.tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, return_tensors="pt", return_dict=True
+        ).to(self.device)
+        with torch.no_grad():
+            output = self.model.generate(**inputs, max_new_tokens=24, do_sample=False)
+        text = self.tokenizer.decode(output[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).lower()
+        rel = re.search(r"relation:\s*([a-z]+)", text)
+        person = re.search(r"person:\s*(.+)", text)
+        rel_word = rel and RELATION_VOCAB_ALIASES.get(rel.group(1), rel.group(1))
+        if not rel or not person or rel_word not in RELATION_VOCAB:
+            return None
+        name = person.group(1).strip().strip("'\".?")
+        if not name or name == "none":
+            return None
+        # The name must come from the question -- not one the model made up.
+        # Casual typing drops the apostrophe ("thors mom"), so a question word
+        # may carry an extra possessive "s"; the model may also fix a typo
+        # ("surthur" for "surtur") -- a close match keeps the question's word.
+        q_words, name_words = self._words(question), []
+        for w in self._words(name):
+            if w in q_words or w + "s" in q_words:
+                name_words.append(w)
+            else:
+                close = difflib.get_close_matches(w, q_words, n=1, cutoff=0.8)
+                if not close:
+                    return None
+                name_words.append(close[0])
+        # The model copied an apostrophe-less possessive ("lokis dad"):
+        # strip it if only the stripped form is a known name.
+        last = name_words[-1]
+        if len(last) > 2 and last.endswith("s"):
+            stripped = name_words[:-1] + [last[:-1]]
+            if (self._entity_spans(name_words) != [(0, len(name_words))]
+                    and self._entity_spans(stripped) == [(0, len(stripped))]):
+                name_words = stripped
+        relation, word = RELATION_VOCAB[rel_word]
+        return " ".join(name_words), relation, word
+
+    @staticmethod
+    def _words(text):
+        words = re.findall(r"[a-z0-9][a-z0-9'.\-]*", text.lower().replace("’", "'"))
+        return [(w[:-2] if w.endswith("'s") else w.rstrip("'")).rstrip(".") for w in words]
+
+    def _entity_spans(self, words):
+        """(start, end) of phrases that are a well-connected character's name
+        or alias -- dictionary NER over the alias table. Longest first,
+        non-overlapping."""
+        spans, used = [], set()
+        for n in range(min(5, len(words)), 0, -1):
+            for i in range(len(words) - n + 1):
+                gram = words[i:i + n]
+                if set(range(i, i + n)) & used or gram[0] in ENTITY_STOPWORDS or gram[-1] in ENTITY_STOPWORDS:
+                    continue
+                phrase = " ".join(gram)
+                titles = [t for (t,) in self.graph.execute(
+                    "SELECT DISTINCT title FROM aliases WHERE alias = ? AND kind <= 1", (phrase,))]
+                titles += [t for (t,) in self.graph.execute(
+                    "SELECT title FROM nodes WHERE universe = 'Earth-616' AND bare_name LIKE ?", (phrase + " %",))]
+                if n >= 2:  # short first names: "gwen stacy" -> Gwendolyne Stacy, "matt murdock"
+                    titles += [t for (t,) in self.graph.execute(
+                        "SELECT title FROM nodes WHERE universe = 'Earth-616' AND bare_name LIKE ?",
+                        (f"{gram[0]}% {' '.join(gram[1:])}",))]
+                if max(self._degree(titles).values(), default=0) >= ENTITY_MIN_DEGREE:
+                    spans.append((i, i + n))
+                    used |= set(range(i, i + n))
+        return sorted(spans)
+
+    def _parse_relation_loose(self, question):
+        words = self._words(question)
+        rel_at = next((i for i, w in enumerate(words) if w in RELATION_WORDS or w in KILLER_WORDS), None)
+        if rel_at is None:
+            return None
+        word = words[rel_at]
+        spans = [sp for sp in self._entity_spans(words) if not sp[0] <= rel_at < sp[1]]
+        if not spans:
+            return None
+        # The name right before the word owns it ("the hulk's cousin", not
+        # "she-hulk"); otherwise the first name after it ("father of X").
+        before = [sp for sp in spans if sp[1] <= rel_at]
+        start, end = before[-1] if before else spans[0]
+        relation = "killed_by" if word in KILLER_WORDS else RELATION_WORDS[word]
+        return " ".join(words[start:end]), relation, word
 
     def _resolve_subject(self, name, universe, relation_check):
         """Entity a name refers to, via infobox aliases: "Magneto" -> Max
@@ -369,6 +628,9 @@ class RagEngine:
         subj_text, relation, word = parsed
 
         def edges_of(title):
+            if relation == "victims":
+                return [(t, n, False) for t, n in self.graph.execute(
+                    "SELECT source_title, note FROM edges WHERE target_title = ? AND relation = 'killed_by'", (title,))]
             rows = [(t, n, False) for t, n in self.graph.execute(
                 "SELECT target_title, note FROM edges WHERE source_title = ? AND relation = ? AND target_title IS NOT NULL",
                 (title, relation))]
@@ -403,7 +665,8 @@ class RagEngine:
         # first, then other same-reality edges, then the rest.
         stem = word.rstrip("s") if word not in ("twin", "parents") else word
         stem = {"parent": "", "parents": "", "child": "", "children": "", "kid": "", "sibling": "",
-                "killed": "", "murdered": ""}.get(stem, stem)
+                "killed": "", "murdered": "", "kill": "", "killer": "", "murderer": "", "death": "",
+                "dad": "father", "mom": "mother"}.get(stem, stem)
         subj_universe = universe_of({"title": subject})
         def order(row):
             # Notes on reverse edges describe the OTHER side ("father" on
@@ -617,6 +880,7 @@ class RagEngine:
                temperature=DEFAULT_TEMPERATURE, system_prompt=DEFAULT_PROMPT, chunks=None):
         """temperature=0 -> greedy decoding (deterministic; what evals use).
         Pass `chunks` to skip retrieval when the caller already has them."""
+        question = self.standalone_question(question, history)
         if chunks is None:
             chunks = self.retrieve(question, k)
         messages = self._build_messages(question, chunks, history or [], system_prompt)
@@ -636,6 +900,7 @@ class RagEngine:
         ("token", text) repeatedly as the model generates, then ("done", None).
         Lets the web UI show text as it's written instead of waiting the full
         ~20-30s for a complete reply."""
+        question = self.standalone_question(question, history)
         chunks = self.retrieve(question, k)
         sources = [{"title": m["title"], "heading": m["heading"], "url": m["url"]} for _, m in chunks]
         yield "sources", sources
